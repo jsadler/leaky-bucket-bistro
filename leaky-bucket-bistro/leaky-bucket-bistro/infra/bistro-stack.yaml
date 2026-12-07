@@ -1,0 +1,168 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Leaky Bucket Bistro - DELIBERATELY VULNERABLE demo app for AWS Continuum.
+  Deploy ONLY in an isolated sandbox account. Access is restricted to AllowedCidr.
+
+Parameters:
+  SourceBucket:
+    Type: String
+    Description: Existing S3 bucket holding the source zip (also used by Continuum code analysis)
+  SourceKey:
+    Type: String
+    Default: leaky-bucket-bistro.zip
+  AllowedCidr:
+    Type: String
+    Description: Your public IP in CIDR form (e.g. 203.0.113.10/32). Only this range can reach the app.
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$'
+  InstanceType:
+    Type: String
+    Default: t3.small
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  # ---------- Network ----------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.42.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{ Key: Name, Value: leaky-bucket-bistro }]
+  Igw:
+    Type: AWS::EC2::InternetGateway
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: { VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw }
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.42.1.0/24
+      MapPublicIpOnLaunch: true
+      AvailabilityZone: !Select [0, !GetAZs '']
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc }
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties: { RouteTableId: !Ref RouteTable, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw }
+  SubnetRta:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicSubnet, RouteTableId: !Ref RouteTable }
+
+  ApiSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Leaky Bucket Bistro API - your IP only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: !Ref AllowedCidr, Description: API from your IP }
+      # No SSH - use Session Manager
+
+  # ---------- Frontend website bucket (IP-restricted) ----------
+  WebBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      WebsiteConfiguration: { IndexDocument: index.html, ErrorDocument: index.html }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+  WebBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref WebBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ReadFromYourIpOnly
+            Effect: Allow
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: !Sub '${WebBucket.Arn}/*'
+            Condition: { IpAddress: { 'aws:SourceIp': !Ref AllowedCidr } }
+
+  # ---------- Backend EC2 ----------
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: sts:AssumeRole }]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore]
+      Policies:
+        - PolicyName: bistro-s3
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:aws:s3:::${SourceBucket}/${SourceKey}'
+              - Effect: Allow
+                Action: [s3:PutObject, s3:DeleteObject, s3:ListBucket]
+                Resource: [!GetAtt WebBucket.Arn, !Sub '${WebBucket.Arn}/*']
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { Roles: [!Ref InstanceRole] }
+
+  ApiInstance:
+    Type: AWS::EC2::Instance
+    DependsOn: DefaultRoute
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds: [!Ref ApiSg]
+      IamInstanceProfile: !Ref InstanceProfile
+      MetadataOptions: { HttpTokens: required, HttpEndpoint: enabled }
+      Tags: [{ Key: Name, Value: leaky-bucket-bistro-api }]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          dnf install -y nodejs npm unzip gcc-c++ make python3
+          mkdir -p /opt/bistro && cd /opt/bistro
+          aws s3 cp s3://${SourceBucket}/${SourceKey} app.zip
+          unzip -o app.zip && cd leaky-bucket-bistro
+
+          # Backend as a systemd service
+          cd backend && npm install --omit=dev && cd ..
+          cat > /etc/systemd/system/bistro.service <<'EOF'
+          [Unit]
+          Description=Leaky Bucket Bistro API
+          After=network.target
+          [Service]
+          WorkingDirectory=/opt/bistro/leaky-bucket-bistro/backend
+          ExecStart=/usr/bin/node server.js
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          systemctl daemon-reload && systemctl enable --now bistro
+
+          # Build frontend pointed at this instance, publish to the website bucket
+          TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')
+          PUBIP=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/public-ipv4)
+          cd frontend
+          echo "VITE_API_URL=http://$PUBIP:8080" > .env
+          npm install && npm run build
+          aws s3 sync dist/ s3://${WebBucket} --delete
+
+Outputs:
+  FrontendUrl:
+    Description: React app (S3 website) - reachable from AllowedCidr only
+    Value: !GetAtt WebBucket.WebsiteURL
+  ApiUrl:
+    Description: Pentest target for Continuum
+    Value: !Sub 'http://${ApiInstance.PublicIp}:8080'
+  WebBucketName:
+    Value: !Ref WebBucket
+  SourceZip:
+    Description: Point Continuum code analysis here
+    Value: !Sub 's3://${SourceBucket}/${SourceKey}'
